@@ -624,5 +624,310 @@ class IngestionSafetyTests(unittest.TestCase):
         self.assertEqual(videos_col.create_index.call_count, 2)
 
 
+def _make_distinct_frame(sec_idx: int, sub_idx: int, seed_offset: int, size: int = 64) -> np.ndarray:
+    """Create a deterministic BGR frame with high spatial variance and unique per-second structure."""
+    y = np.linspace(0, 1, size, dtype=np.float32)[:, None]
+    x = np.linspace(0, 1, size, dtype=np.float32)[None, :]
+    freq_x = 1.5 + ((seed_offset * 3 + sec_idx) % 5) * 0.9
+    freq_y = 1.2 + ((seed_offset * 2 + sec_idx * 2) % 5) * 0.8
+    phase = 0.4 * seed_offset + 0.7 * sec_idx + 0.02 * sub_idx
+    if seed_offset % 3 == 0:
+        pattern = 0.5 + 0.45 * np.sin(2.0 * np.pi * (freq_x * x + freq_y * y) + phase)
+    elif seed_offset % 3 == 1:
+        pattern = 0.5 + 0.45 * np.cos(2.0 * np.pi * (freq_x * (x - y) + phase))
+    else:
+        pattern = 0.5 + 0.45 * np.sin(2.0 * np.pi * freq_x * x + phase) * np.cos(
+            2.0 * np.pi * freq_y * y - phase
+        )
+    gray = np.clip(pattern * 255.0, 0, 255).astype(np.uint8)
+    return np.repeat(gray[:, :, None], 3, axis=2)
+
+
+def _write_synthetic_video(path: Path, frames: list[np.ndarray], fps: float = 32.0) -> None:
+    """Write BGR frames to an MP4 file for non-destructive integration testing."""
+    import cv2
+
+    height, width = frames[0].shape[:2]
+    writer = cv2.VideoWriter(
+        str(path),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        fps,
+        (width, height),
+    )
+    if not writer.isOpened():
+        raise RuntimeError(f"Unable to open VideoWriter for {path}")
+    try:
+        for frame in frames:
+            writer.write(frame)
+    finally:
+        writer.release()
+
+
+class BaselineValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.db_dir = self.root / "db_videos"
+        self.queries_dir = self.root / "test_queries"
+        (self.queries_dir / "positive").mkdir(parents=True, exist_ok=True)
+        (self.queries_dir / "negative").mkdir(parents=True, exist_ok=True)
+        self.db_dir.mkdir(parents=True, exist_ok=True)
+
+        self.fps = 32
+        self.vid_a_frames = [
+            _make_distinct_frame(sec, sub, seed_offset=0)
+            for sec in range(4)
+            for sub in range(self.fps)
+        ]
+        self.vid_b_frames = [
+            _make_distinct_frame(sec, sub, seed_offset=1)
+            for sec in range(4)
+            for sub in range(self.fps)
+        ]
+        self.neg_frames = [
+            _make_distinct_frame(sec, sub, seed_offset=2)
+            for sec in range(2)
+            for sub in range(self.fps)
+        ]
+        # Exact 2-second clip sliced from Video_02 starting at t=1.0s
+        self.pos_frames = self.vid_b_frames[self.fps : 3 * self.fps]
+
+        self.vid_a_path = self.db_dir / "Video_01.mp4"
+        self.vid_b_path = self.db_dir / "Video_02.mp4"
+        self.pos_query_path = self.queries_dir / "positive" / "positive1_Video_02_1-3.mp4"
+        self.neg_query_path = self.queries_dir / "negative" / "negative_1.mp4"
+
+        _write_synthetic_video(self.vid_a_path, self.vid_a_frames, fps=float(self.fps))
+        _write_synthetic_video(self.vid_b_path, self.vid_b_frames, fps=float(self.fps))
+        _write_synthetic_video(self.pos_query_path, self.pos_frames, fps=float(self.fps))
+        _write_synthetic_video(self.neg_query_path, self.neg_frames, fps=float(self.fps))
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_end_to_end_positive_and_source_identification_live(self):
+        db_paths = {"Video_01": self.vid_a_path, "Video_02": self.vid_b_path}
+        with (
+            patch("services.matcher.extract_stored_frames_from_db", side_effect=FileNotFoundError),
+            patch("services.matcher.extract_stored_frames_at_fps", side_effect=FileNotFoundError),
+            patch("services.matcher.NCC_COARSE_THRESHOLD", 0.65),
+            patch("services.matcher.NCC_FINE_THRESHOLD", 0.70),
+        ):
+            result = match_query_clip_live(self.pos_query_path, db_paths, method="standard")
+
+        self.assertTrue(result.matched)
+        self.assertEqual(result.video_id, "Video_02")
+        self.assertLessEqual(abs(result.start_timestamp_sec - 1.0), 0.25)
+        self.assertGreaterEqual(result.confidence, 0.90)
+
+    def test_end_to_end_positive_per_video_pipeline(self):
+        import cv2
+        from services.frame_extractor import extract_frames_at_fps
+
+        docs_by_vid: dict[str, list[dict]] = {}
+        for vid, path in [("Video_01", self.vid_a_path), ("Video_02", self.vid_b_path)]:
+            coarse = extract_frames_at_fps(path, 1)
+            docs = []
+            for frame_arr, ts in coarse:
+                ok, buf = cv2.imencode(".png", (frame_arr * 255.0).astype(np.uint8))
+                self.assertTrue(ok)
+                docs.append(
+                    {"video_id": vid, "frame_data": buf.tobytes(), "timestamp_sec": ts, "fps": 1}
+                )
+            docs_by_vid[vid] = docs
+
+        with (
+            patch("services.matcher.NCC_COARSE_THRESHOLD", 0.65),
+            patch("services.matcher.NCC_FINE_THRESHOLD", 0.70),
+        ):
+            result = match_query_clip_per_video(
+                self.pos_query_path,
+                ["Video_01", "Video_02"],
+                lambda vid: docs_by_vid[vid],
+                {"Video_01": self.vid_a_path, "Video_02": self.vid_b_path},
+            )
+
+        self.assertTrue(result.matched)
+        self.assertEqual(result.video_id, "Video_02")
+        self.assertLessEqual(abs(result.start_timestamp_sec - 1.0), 0.25)
+        self.assertGreaterEqual(result.confidence, 0.90)
+
+    def test_end_to_end_known_negative_returns_no_match(self):
+        db_paths = {"Video_01": self.vid_a_path, "Video_02": self.vid_b_path}
+        with (
+            patch("services.matcher.extract_stored_frames_from_db", side_effect=FileNotFoundError),
+            patch("services.matcher.extract_stored_frames_at_fps", side_effect=FileNotFoundError),
+            patch("services.matcher.NCC_COARSE_THRESHOLD", 0.65),
+            patch("services.matcher.NCC_FINE_THRESHOLD", 0.70),
+        ):
+            result = match_query_clip_live(self.neg_query_path, db_paths, method="standard")
+
+        self.assertFalse(result.matched)
+        self.assertEqual(result.video_id, "")
+
+    def test_duplicate_ingestion_force_false_and_index_directory(self):
+        from unittest.mock import MagicMock
+        import ingest
+        from routers.references import _index_directory_sync
+
+        # 1. ingest(..., force=False) skips already-ingested video_id without re-extracting
+        frames_col = MagicMock()
+        frames_col.count_documents.return_value = 10
+        videos_col = MagicMock()
+        videos_col.find_one.return_value = None
+        fake_db = {"frames": frames_col, "videos": videos_col}
+        fake_client = MagicMock()
+        fake_client.__getitem__.return_value = fake_db
+
+        with (
+            patch("ingest.pymongo.MongoClient", return_value=fake_client),
+            patch("ingest._ingest_video") as ingest_vid_mock,
+        ):
+            ingest.ingest(self.db_dir, force=False)
+        ingest_vid_mock.assert_not_called()
+
+        # 2. _index_directory_sync skips existing video_id and duplicate SHA-256 file
+        dup_path = self.db_dir / "Video_02_dup.mp4"
+        dup_path.write_bytes(self.vid_b_path.read_bytes())
+
+        idx_frames = MagicMock()
+        idx_frames.distinct.return_value = ["Video_01"]
+        idx_videos = MagicMock()
+        idx_videos.distinct.return_value = [ingest.compute_file_sha256(self.vid_b_path)]
+        idx_db = {"frames": idx_frames, "videos": idx_videos}
+
+        with (
+            patch.object(config, "DB_VIDEOS_DIR", self.db_dir),
+            patch.object(config, "PROCESSED_FRAMES_DIR", self.root / "processed"),
+            patch.object(config, "QUERY_UPLOAD_DIR", self.root / "uploads"),
+            patch("routers.references.get_sync_database", return_value=idx_db),
+            patch("routers.references._ingest_single_video_sync", return_value=4) as single_sync,
+        ):
+            summary = _index_directory_sync()
+
+        self.assertTrue(summary["success"])
+        self.assertEqual(summary["indexed"], [])
+        self.assertEqual(summary["skipped"], ["Video_01", "Video_02", "Video_02_dup"])
+        self.assertEqual(summary["failed"], [])
+        single_sync.assert_not_called()
+
+    def test_invalid_inputs_api_and_ncc_edge_cases(self):
+        from services.ncc import patch_pass_ratio
+
+        # Mismatched shapes and flat frames return 0.0 safely
+        self.assertEqual(patch_pass_ratio(np.ones((64, 64), np.float32), np.ones((32, 32), np.float32)), 0.0)
+        self.assertEqual(ncc_score(np.ones((64, 64), np.float32), np.ones((64, 64), np.float32)), 0.0)
+
+        from services.frame_extractor import extract_frames_at_fps
+
+        # Missing/unreadable query file raises IOError cleanly; empty frame extraction returns matched=False
+        with self.assertRaises(IOError):
+            extract_frames_at_fps(self.root / "missing.mp4", 1)
+
+        with patch("services.matcher.extract_frames_at_fps", return_value=[]):
+            empty_res = match_query_clip_per_video(
+                self.root / "empty.mp4",
+                ["Video_01"],
+                lambda _vid: [],
+                {"Video_01": self.vid_a_path},
+            )
+            self.assertFalse(empty_res.matched)
+
+        client = TestClient(app)
+        upload_dir = self.root / "uploads"
+        with (
+            patch.object(config, "CLIPMATCH_API_KEY", "top-secret"),
+            patch.object(config, "QUERY_UPLOAD_DIR", upload_dir),
+            patch.object(config, "MAX_REFERENCE_UPLOAD_BYTES", 16),
+        ):
+            headers = {"X-API-Key": "top-secret"}
+
+            # Disallowed content-type even with .mp4 extension -> 415
+            bad_mime = client.post(
+                "/match",
+                headers=headers,
+                files={"file": ("clip.mp4", b"0" * 32, "text/plain")},
+            )
+            self.assertEqual(bad_mime.status_code, 415)
+
+            # Invalid reference filename -> 400
+            bad_ref_name = client.post(
+                "/api/references",
+                headers=headers,
+                files={"video": ("___!.mp4", b"0" * 8, "video/mp4")},
+            )
+            self.assertEqual(bad_ref_name.status_code, 400)
+
+            # Oversized reference upload -> 413 with cleanup
+            big_ref = client.post(
+                "/api/references",
+                headers=headers,
+                files={"video": ("Valid_Ref.mp4", b"0" * 32, "video/mp4")},
+            )
+            self.assertEqual(big_ref.status_code, 413)
+            self.assertEqual(list(upload_dir.glob("*")), [])
+
+    def test_benchmark_parsing_metrics_and_smoke_run(self):
+        import json
+        import benchmark
+
+        available = ["Video_01", "Video_12", "Video_126", "Video_200"]
+        self.assertEqual(
+            benchmark.parse_ground_truth_from_name("positive/positive1_Video_01_0-35-0.mp4", available),
+            (True, "Video_01", None, None),
+        )
+        self.assertEqual(
+            benchmark.parse_ground_truth_from_name("positive/positive18_Video_126_17_0-32.mp4", available),
+            (True, "Video_126", None, None),
+        )
+        self.assertEqual(
+            benchmark.parse_ground_truth_from_name("positive/positive25Video_200_0-12-0.mp4", available),
+            (True, "Video_200", None, None),
+        )
+        self.assertEqual(
+            benchmark.parse_ground_truth_from_name("negative/negative_1.mp4", available),
+            (False, None, None, None),
+        )
+        self.assertEqual(
+            benchmark.parse_ground_truth_from_name("Video_12(0_10-0_25).mp4", available),
+            (True, "Video_12", 10.0, 25.0),
+        )
+
+        sweep_csv = self.root / "sweep.csv"
+        details_csv = self.root / "details.csv"
+        summary_json = self.root / "summary.json"
+        with (
+            patch("benchmark.extract_stored_frames_from_db", side_effect=FileNotFoundError),
+            patch("benchmark.extract_stored_frames_at_fps", side_effect=FileNotFoundError),
+            patch("benchmark.NCC_COARSE_THRESHOLD", 0.65),
+            patch("benchmark.NCC_FINE_THRESHOLD", 0.70),
+        ):
+            summary = benchmark.run_benchmark(
+                queries_dir=self.queries_dir,
+                db_videos_dir=self.db_dir,
+                method="standard",
+                output_sweep_csv=sweep_csv,
+                output_details_csv=details_csv,
+                use_configured_thresholds=True,
+                output_summary_json=summary_json,
+            )
+
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["dataset_videos"], 2)
+        self.assertGreater(summary["dataset_duration_sec"], 7.0)
+        self.assertEqual(summary["evaluated_queries"], 2)
+        baseline = summary["configured_baseline"]
+        self.assertEqual(baseline["true_positives"], 1)
+        self.assertEqual(baseline["true_negatives"], 1)
+        self.assertEqual(baseline["false_positives"], 0)
+        self.assertEqual(baseline["false_negatives"], 0)
+        self.assertEqual(baseline["specificity"], 1.0)
+        self.assertEqual(baseline["timestamp_labelled_queries"], 0)
+        self.assertTrue(details_csv.is_file() and sweep_csv.is_file() and summary_json.is_file())
+        parsed_json = json.loads(summary_json.read_text(encoding="utf-8"))
+        self.assertGreater(parsed_json["max_peak_rss_mb"], 0.0)
+        self.assertGreater(parsed_json["max_peak_traced_mb"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()
