@@ -25,6 +25,8 @@ env/
 tmp/
 processed_frames/
 db_videos/
+new_db/
+test_queries/
 
 # Logs
 *.log

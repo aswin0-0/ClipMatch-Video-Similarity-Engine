@@ -19,16 +19,25 @@ from __future__ import annotations
 import logging
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import AsyncGenerator
 
 import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 
-from config import MONGO_DB_NAME, MONGO_URI, ensure_directories
+from config import (
+    ALLOWED_CORS_ORIGINS,
+    MONGO_DB_NAME,
+    MONGO_URI,
+    ensure_directories,
+    mask_mongo_uri,
+)
 from database import close_client, get_database
 from routers.match import router as match_router
+from routers.references import router as references_router
 
 # ── Logging setup ─────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -46,7 +55,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Application lifespan manager."""
     logger.info("ClipMatch starting up …")
     ensure_directories()
-    logger.info("Directories ready. Connecting to MongoDB at %s …", MONGO_URI)
+    logger.info("Directories ready. Connecting to MongoDB at %s …", mask_mongo_uri(MONGO_URI))
 
     # Trigger lazy client creation to surface connection errors early
     _ = get_database()
@@ -78,15 +87,20 @@ app = FastAPI(
 # ── CORS middleware ───────────────────────────────────────────────────────────
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Tighten in production
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_CORS_ORIGINS,
+    allow_credentials="*" not in ALLOWED_CORS_ORIGINS,
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key"],
 )
 
 
-# ── Routers ───────────────────────────────────────────────────────────────────
+# ── Routers & Frontend ────────────────────────────────────────────────────────
 app.include_router(match_router, prefix="")
+app.include_router(references_router, prefix="")
+
+_FRONTEND_DIR = Path(__file__).parent / "frontend"
+if _FRONTEND_DIR.is_dir():
+    app.mount("/ui", StaticFiles(directory=str(_FRONTEND_DIR), html=True), name="frontend")
 
 
 # ── Built-in endpoints ────────────────────────────────────────────────────────
@@ -99,15 +113,18 @@ async def root() -> JSONResponse:
             "version": "1.0.0",
             "description": "NCC-based video fingerprinting API",
             "endpoints": {
-                "match": "POST /match — Upload a query clip to find its match",
-                "health": "GET  /health — Liveness & MongoDB connectivity check",
-                "docs": "GET  /docs   — Interactive Swagger UI",
+                "match": "POST /match (and POST /api/match) — Upload a query clip to find its match",
+                "references": "GET/POST /api/references — Manage indexed reference library",
+                "health": "GET /health (and GET /api/health) — Liveness & MongoDB connectivity check",
+                "ui": "GET /ui/index.html — Web interface",
+                "docs": "GET /docs — Interactive Swagger UI",
             },
         }
     )
 
 
 @app.get("/health", tags=["Info"], summary="Liveness probe with MongoDB check")
+@app.get("/api/health", tags=["Info"], summary="Liveness probe with MongoDB check")
 async def health() -> JSONResponse:
     """
     Return HTTP 200 if the service is alive and MongoDB is reachable.
@@ -132,7 +149,7 @@ async def health() -> JSONResponse:
             content={
                 "status": "degraded",
                 "database": "unreachable",
-                "detail": str(exc),
+                "detail": "Database connectivity check failed.",
             },
         )
 

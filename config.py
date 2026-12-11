@@ -6,11 +6,38 @@ All environment variables are parsed here and exposed as typed constants.
 import os
 import re
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 from dotenv import load_dotenv
 
 # Load .env from the project root (one level up from this file if inside a package,
 # or the same directory if run from project root).
 load_dotenv(dotenv_path=Path(__file__).parent / ".env")
+
+
+def _parse_bool(name: str, default: str = "false") -> bool:
+    """Parse a boolean environment variable consistently."""
+    return os.getenv(name, default).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_csv_list(raw: str) -> list[str]:
+    """Parse a comma-separated environment setting into non-empty entries."""
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def mask_mongo_uri(uri: str) -> str:
+    """Redact userinfo password from a MongoDB URI before logging."""
+    try:
+        parts = urlsplit(uri)
+        if parts.password is None:
+            return uri
+        user = parts.username or ""
+        host = parts.hostname or ""
+        if parts.port:
+            host = f"{host}:{parts.port}"
+        netloc = f"{user}:***@{host}" if user else f"***@{host}"
+        return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    except ValueError:
+        return "<redacted-mongo-uri>"
 
 
 # ── MongoDB ──────────────────────────────────────────────────────────────────
@@ -29,15 +56,8 @@ NCC_FINE_THRESHOLD: float = float(os.getenv("NCC_FINE_THRESHOLD", "0.60"))
 # ── Matching optimization settings ──────────────────────────────────────────
 FINE_SEARCH_WINDOW_SEC: float = float(os.getenv("FINE_SEARCH_WINDOW_SEC", "20"))
 WINDOW_PADDING_SEC: float = float(os.getenv("WINDOW_PADDING_SEC", "5"))
-ENABLE_MIRROR_MATCHING: bool = os.getenv("ENABLE_MIRROR_MATCHING", "false").lower() in {
-    "1",
-    "true",
-    "yes",
-    "on",
-}
-ENABLE_PATCH_EARLY_REJECTION: bool = os.getenv(
-    "ENABLE_PATCH_EARLY_REJECTION", "true"
-).lower() in {"1", "true", "yes", "on"}
+ENABLE_MIRROR_MATCHING: bool = _parse_bool("ENABLE_MIRROR_MATCHING", "false")
+ENABLE_PATCH_EARLY_REJECTION: bool = _parse_bool("ENABLE_PATCH_EARLY_REJECTION", "true")
 PATCH_GRID_SIZE: int = int(os.getenv("PATCH_GRID_SIZE", "4"))
 PATCH_SCORE_THRESHOLD: float = float(os.getenv("PATCH_SCORE_THRESHOLD", "0.20"))
 PATCH_MIN_PASS_RATIO: float = float(os.getenv("PATCH_MIN_PASS_RATIO", "0.50"))
@@ -46,12 +66,27 @@ PATCH_MIN_PASS_RATIO: float = float(os.getenv("PATCH_MIN_PASS_RATIO", "0.50"))
 COARSE_FPS: int = int(os.getenv("COARSE_FPS", "1"))
 FINE_FPS: int = int(os.getenv("FINE_FPS", "32"))
 FRAME_SIZE: int = int(os.getenv("FRAME_SIZE", "256"))
-STORE_FINE_FRAMES: bool = os.getenv("STORE_FINE_FRAMES", "false").lower() in {
-    "1",
-    "true",
-    "yes",
-    "on",
-}
+STORE_FINE_FRAMES: bool = _parse_bool("STORE_FINE_FRAMES", "false")
+
+# ── API security & upload limits ─────────────────────────────────────────────
+ALLOWED_VIDEO_EXTENSIONS: tuple[str, ...] = (
+    ".mp4",
+    ".avi",
+    ".mkv",
+    ".mov",
+    ".webm",
+    ".flv",
+)
+MAX_UPLOAD_BYTES: int = int(os.getenv("MAX_UPLOAD_BYTES", str(100 * 1024 * 1024)))
+MAX_REFERENCE_UPLOAD_BYTES: int = int(
+    os.getenv("MAX_REFERENCE_UPLOAD_BYTES", str(500 * 1024 * 1024))
+)
+MAX_QUERY_DURATION_SEC: float = float(os.getenv("MAX_QUERY_DURATION_SEC", "120"))
+CLIPMATCH_API_KEY: str = os.getenv("CLIPMATCH_API_KEY", "").strip()
+ALLOW_UNAUTHENTICATED: bool = _parse_bool("ALLOW_UNAUTHENTICATED", "false")
+ALLOWED_CORS_ORIGINS: list[str] = _parse_csv_list(
+    os.getenv("ALLOWED_CORS_ORIGINS", "http://localhost:8000,http://127.0.0.1:8000")
+)
 
 
 def video_sort_key(value: str | Path) -> tuple[int, str]:

@@ -1,9 +1,20 @@
+import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
+from fastapi.testclient import TestClient
 
-from services.matcher import MatchResult, _fine_search
+import config
+from main import app
+from services.matcher import (
+    MatchResult,
+    _coarse_search,
+    _fine_search,
+    match_query_clip_live,
+    match_query_clip_per_video,
+)
 from services.ncc import (
     ncc_score,
     score_query_against_db_frames_oriented,
@@ -99,6 +110,518 @@ class MatchingFeaturesTests(unittest.TestCase):
         candidates = _coarse_search([self.frame], docs)
         self.assertIn("test_vid", candidates)
         self.assertGreater(candidates["test_vid"][0][0], 0.99)
+
+    def test_ncc_alternate_mode_preserves_similarity(self):
+        brighter = np.clip(self.frame + 0.15, 0.0, 1.0)
+        self.assertGreater(ncc_score(self.frame, brighter, method="alternate"), 0.95)
+        self.assertEqual(ncc_score(self.frame, np.zeros_like(self.frame), method="alternate"), 0.0)
+
+    def test_coarse_search_supports_mirror_matching(self):
+        import cv2
+
+        raw_uint8 = (self.frame * 255.0).astype(np.uint8)
+        ok, buf = cv2.imencode(".png", raw_uint8)
+        self.assertTrue(ok)
+        docs = [
+            {"video_id": "mirror_vid", "frame_data": buf.tobytes(), "timestamp_sec": 0.0, "fps": 1},
+        ]
+        mirrored_query = [np.fliplr(self.frame)]
+        with patch("services.matcher.ENABLE_MIRROR_MATCHING", True):
+            candidates = _coarse_search(mirrored_query, docs)
+        self.assertIn("mirror_vid", candidates)
+        self.assertGreater(candidates["mirror_vid"][0][0], 0.99)
+
+    @patch("services.matcher._fine_search")
+    @patch("services.matcher._coarse_search_live")
+    @patch("services.matcher.get_video_duration_sec", return_value=5.0)
+    @patch("services.matcher.extract_frames_at_fps")
+    def test_live_match_ranks_all_candidates_by_default(
+        self,
+        extract_frames,
+        _duration,
+        coarse_live,
+        fine_search,
+    ):
+        extract_frames.return_value = [(self.frame, 0.0)]
+        coarse_live.return_value = (
+            {
+                "Video_01": [(0.78, 1.0)],
+                "Video_02": [(0.92, 4.0)],
+            },
+            {"Video_01": (0.78, 1.0), "Video_02": (0.92, 4.0)},
+        )
+        # Video_02 is evaluated first (higher coarse score) and wins over Video_01
+        fine_search.side_effect = [
+            (0.95, 4.0, "normal"),
+            (0.80, 1.0, "normal"),
+        ]
+
+        result = match_query_clip_live(
+            "query.mp4",
+            {"Video_01": Path("Video_01.mp4"), "Video_02": Path("Video_02.mp4")},
+        )
+
+        self.assertTrue(result.matched)
+        self.assertEqual(result.video_id, "Video_02")
+        self.assertEqual(result.confidence, 0.95)
+        self.assertFalse(coarse_live.call_args.kwargs["stop_on_first_hit"])
+
+    def test_mask_mongo_uri_redacts_password(self):
+        masked = config.mask_mongo_uri("mongodb+srv://alice:s3cr3t@cluster.example.net/clipmatch")
+        self.assertIn("alice:***@cluster.example.net", masked)
+        self.assertNotIn("s3cr3t", masked)
+
+    @patch("services.matcher._evaluate_fine_candidates")
+    @patch("services.matcher.get_video_duration_sec", return_value=2.0)
+    @patch("services.matcher.extract_frames_at_fps")
+    def test_match_query_clip_per_video_streams_one_video_at_a_time(
+        self,
+        extract_frames,
+        _duration,
+        eval_fine,
+    ):
+        import cv2
+
+        extract_frames.return_value = [(self.frame, 0.0)]
+        ok_match, buf_match = cv2.imencode(".png", (self.frame * 255.0).astype(np.uint8))
+        ok_miss, buf_miss = cv2.imencode(".png", np.zeros((256, 256), dtype=np.uint8))
+        self.assertTrue(ok_match and ok_miss)
+
+        docs_by_video = {
+            "Video_01": [{"video_id": "Video_01", "frame_data": buf_miss.tobytes(), "timestamp_sec": 0.0, "fps": 1}],
+            "Video_02": [{"video_id": "Video_02", "frame_data": buf_match.tobytes(), "timestamp_sec": 3.0, "fps": 1}],
+        }
+        fetched_order = []
+
+        def fetch_one(video_id: str):
+            fetched_order.append(video_id)
+            return docs_by_video[video_id]
+
+        eval_fine.return_value = MatchResult(
+            matched=True,
+            video_id="Video_02",
+            timestamp_sec=3.0,
+            confidence=0.99,
+        )
+
+        result = match_query_clip_per_video(
+            "query.mp4",
+            ["Video_02", "Video_01"],
+            fetch_one,
+            {"Video_01": Path("Video_01.mp4"), "Video_02": Path("Video_02.mp4")},
+        )
+
+        self.assertTrue(result.matched)
+        self.assertEqual(fetched_order, ["Video_01", "Video_02"])
+        candidates = eval_fine.call_args.kwargs["candidates"]
+        self.assertEqual(list(candidates.keys()), ["Video_02"])
+        self.assertEqual(candidates["Video_02"][0][1], 3.0)
+
+
+class MatchEndpointSecurityTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.upload_dir = Path(self.temp_dir.name) / "uploads"
+        self.client = TestClient(app)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_match_auth_fail_closed_and_key_check(self):
+        with (
+            patch.object(config, "CLIPMATCH_API_KEY", ""),
+            patch.object(config, "ALLOW_UNAUTHENTICATED", False),
+        ):
+            res = self.client.post(
+                "/match",
+                files={"file": ("clip.mp4", b"0" * 32, "video/mp4")},
+            )
+            self.assertEqual(res.status_code, 503)
+
+        with (
+            patch.object(config, "CLIPMATCH_API_KEY", "top-secret"),
+            patch.object(config, "ALLOW_UNAUTHENTICATED", False),
+        ):
+            res_missing = self.client.post(
+                "/match",
+                files={"file": ("clip.mp4", b"0" * 32, "video/mp4")},
+            )
+            self.assertEqual(res_missing.status_code, 401)
+
+            res_wrong = self.client.post(
+                "/match",
+                headers={"X-API-Key": "wrong"},
+                files={"file": ("clip.mp4", b"0" * 32, "video/mp4")},
+            )
+            self.assertEqual(res_wrong.status_code, 401)
+
+    def test_match_rejects_invalid_extension_empty_and_oversized(self):
+        with (
+            patch.object(config, "CLIPMATCH_API_KEY", "top-secret"),
+            patch.object(config, "QUERY_UPLOAD_DIR", self.upload_dir),
+            patch.object(config, "MAX_UPLOAD_BYTES", 16),
+        ):
+            headers = {"X-API-Key": "top-secret"}
+
+            bad_ext = self.client.post(
+                "/match",
+                headers=headers,
+                files={"file": ("notes.txt", b"hello", "text/plain")},
+            )
+            self.assertEqual(bad_ext.status_code, 415)
+
+            empty = self.client.post(
+                "/match",
+                headers=headers,
+                files={"file": ("clip.mp4", b"", "video/mp4")},
+            )
+            self.assertEqual(empty.status_code, 400)
+
+            too_big = self.client.post(
+                "/match",
+                headers=headers,
+                files={"file": ("clip.mp4", b"x" * 32, "video/mp4")},
+            )
+            self.assertEqual(too_big.status_code, 413)
+            self.assertEqual(list(self.upload_dir.glob("*")), [])
+
+    def test_match_rejects_non_video_bytes_and_cleans_up(self):
+        with (
+            patch.object(config, "CLIPMATCH_API_KEY", "top-secret"),
+            patch.object(config, "QUERY_UPLOAD_DIR", self.upload_dir),
+        ):
+            res = self.client.post(
+                "/match",
+                headers={"Authorization": "Bearer top-secret"},
+                files={"file": ("fake.mp4", b"not-actually-a-video-stream" * 5, "video/mp4")},
+            )
+            self.assertEqual(res.status_code, 400)
+            self.assertEqual(list(self.upload_dir.glob("*")), [])
+
+    def test_match_succeeds_with_bearer_and_cleans_temp_file(self):
+        mock_result = MatchResult(
+            matched=True,
+            video_id="Video_01",
+            timestamp_sec=12.0,
+            start_timestamp_sec=12.0,
+            end_timestamp_sec=17.0,
+            confidence=0.91,
+            match_orientation="normal",
+        )
+        with (
+            patch.object(config, "CLIPMATCH_API_KEY", "top-secret"),
+            patch.object(config, "QUERY_UPLOAD_DIR", self.upload_dir),
+            patch("routers.match._validate_video_file"),
+            patch("routers.match._fetch_coarse_video_ids", new=AsyncMock(return_value=["Video_01"])),
+            patch("routers.match._fetch_db_video_paths", new=AsyncMock(return_value={"Video_01": Path("Video_01.mp4")})),
+            patch("routers.match._run_matching", new=AsyncMock(return_value=mock_result)),
+        ):
+            res = self.client.post(
+                "/match",
+                headers={"Authorization": "Bearer top-secret"},
+                files={"file": ("clip.mp4", b"valid-bytes", "video/mp4")},
+            )
+            self.assertEqual(res.status_code, 200)
+            body = res.json()
+            self.assertEqual(body["status"], "match_found")
+            self.assertEqual(body["video_id"], "Video_01")
+            self.assertEqual(list(self.upload_dir.glob("*")), [])
+
+    def test_validate_video_file_enforces_duration_limit(self):
+        from fastapi import HTTPException
+        from unittest.mock import MagicMock
+        from routers.match import _validate_video_file
+
+        cap = MagicMock()
+        cap.isOpened.return_value = True
+        cap.read.return_value = (True, np.zeros((16, 16, 3), dtype=np.uint8))
+        cap.get.side_effect = lambda prop: {
+            3: 640.0,   # CAP_PROP_FRAME_WIDTH
+            4: 480.0,   # CAP_PROP_FRAME_HEIGHT
+            5: 30.0,    # CAP_PROP_FPS
+            7: 6000.0,  # CAP_PROP_FRAME_COUNT -> 200s
+        }.get(prop, 0.0)
+
+        with (
+            patch("routers.match.cv2.VideoCapture", return_value=cap),
+            patch.object(config, "MAX_QUERY_DURATION_SEC", 120.0),
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                _validate_video_file(Path("long.mp4"))
+            self.assertEqual(ctx.exception.status_code, 413)
+            cap.release.assert_called_once()
+
+    def test_health_does_not_leak_internal_exception(self):
+        with patch("main.get_database", side_effect=RuntimeError("internal-host:27017 auth error")):
+            res = self.client.get("/health")
+            self.assertEqual(res.status_code, 503)
+            self.assertNotIn("internal-host", res.text)
+            self.assertEqual(res.json()["detail"], "Database connectivity check failed.")
+
+    def test_api_match_alias_and_ui_serving(self):
+        mock_result = MatchResult(
+            matched=False,
+        )
+        with (
+            patch.object(config, "CLIPMATCH_API_KEY", "top-secret"),
+            patch.object(config, "QUERY_UPLOAD_DIR", self.upload_dir),
+            patch("routers.match._validate_video_file"),
+            patch("routers.match._fetch_coarse_video_ids", new=AsyncMock(return_value=["Video_01"])),
+            patch("routers.match._fetch_db_video_paths", new=AsyncMock(return_value={"Video_01": Path("Video_01.mp4")})),
+            patch("routers.match._run_matching", new=AsyncMock(return_value=mock_result)),
+        ):
+            res = self.client.post(
+                "/api/match",
+                headers={"X-API-Key": "top-secret"},
+                files={"file": ("clip.mp4", b"valid-bytes", "video/mp4")},
+            )
+            self.assertEqual(res.status_code, 200)
+            body = res.json()
+            self.assertEqual(body["status"], "no_match")
+            self.assertIn("processing_time", body)
+
+        ui_res = self.client.get("/ui/index.html")
+        self.assertEqual(ui_res.status_code, 200)
+        self.assertIn("CLIPMATCH", ui_res.text)
+
+
+class ReferencesEndpointTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.db_dir = self.root / "db_videos"
+        self.frames_dir = self.root / "processed_frames"
+        self.upload_dir = self.root / "uploads"
+        self.client = TestClient(app)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_references_requires_auth(self):
+        with (
+            patch.object(config, "CLIPMATCH_API_KEY", "top-secret"),
+            patch.object(config, "ALLOW_UNAUTHENTICATED", False),
+        ):
+            res = self.client.get("/api/references")
+            self.assertEqual(res.status_code, 401)
+
+    def test_references_list_upload_duplicate_and_delete(self):
+        from unittest.mock import MagicMock
+
+        frames_col = MagicMock()
+        frames_col.count_documents = AsyncMock(side_effect=[0, 10])
+        frames_col.delete_many = AsyncMock(
+            side_effect=[MagicMock(deleted_count=10), MagicMock(deleted_count=0)]
+        )
+        agg_cursor = MagicMock()
+        agg_cursor.to_list = AsyncMock(
+            return_value=[{"_id": "Sample_Ref", "frame_count": 10, "max_ts": 9.0}]
+        )
+        frames_col.aggregate.return_value = agg_cursor
+
+        videos_col = MagicMock()
+        videos_col.find_one = AsyncMock(return_value=None)
+        videos_col.delete_many = AsyncMock(
+            side_effect=[MagicMock(deleted_count=1), MagicMock(deleted_count=0)]
+        )
+
+        fake_db = {"frames": frames_col, "videos": videos_col}
+
+        with (
+            patch.object(config, "CLIPMATCH_API_KEY", "top-secret"),
+            patch.object(config, "DB_VIDEOS_DIR", self.db_dir),
+            patch.object(config, "PROCESSED_FRAMES_DIR", self.frames_dir),
+            patch.object(config, "QUERY_UPLOAD_DIR", self.upload_dir),
+            patch("routers.references.get_database", return_value=fake_db),
+            patch("routers.references._validate_video_file"),
+            patch("routers.references._ingest_single_video_sync", return_value=10),
+        ):
+            headers = {"X-API-Key": "top-secret"}
+
+            # 1. Upload reference video
+            up = self.client.post(
+                "/api/references",
+                headers=headers,
+                files={"video": ("Sample Ref!.mp4", b"fake-video-bytes", "video/mp4")},
+            )
+            self.assertEqual(up.status_code, 201)
+            up_body = up.json()
+            self.assertEqual(up_body["video_id"], "Sample_Ref")
+            self.assertEqual(up_body["frames_indexed"], 10)
+            saved_ref = self.db_dir / "Sample_Ref.mp4"
+            self.assertTrue(saved_ref.is_file())
+
+            # 2. Reject duplicate reference upload
+            dup = self.client.post(
+                "/api/references",
+                headers=headers,
+                files={"video": ("Sample_Ref.mp4", b"fake-video-bytes", "video/mp4")},
+            )
+            self.assertEqual(dup.status_code, 409)
+
+            # 3. List references
+            with patch("routers.references._probe_video_metadata", return_value=("1280x720", 10.0)):
+                listed = self.client.get("/api/references", headers=headers)
+            self.assertEqual(listed.status_code, 200)
+            list_body = listed.json()
+            self.assertEqual(list_body["stats"]["indexed_videos"], 1)
+            self.assertEqual(list_body["videos"][0]["resolution"], "1280x720")
+
+            # 4. Reject invalid/traversal video_id on delete
+            bad_del = self.client.delete("/api/references/bad$id", headers=headers)
+            self.assertEqual(bad_del.status_code, 400)
+
+            # 5. Delete from index removes processed PNG cache, preserves raw source video
+            ref_png_dir = self.frames_dir / "Sample_Ref" / "1fps"
+            ref_png_dir.mkdir(parents=True, exist_ok=True)
+            (ref_png_dir / "frame_00000000.png").write_bytes(b"png")
+
+            ok_del = self.client.delete("/api/references/Sample_Ref", headers=headers)
+            self.assertEqual(ok_del.status_code, 200)
+            self.assertEqual(ok_del.json()["deleted_frames"], 10)
+            self.assertFalse((self.frames_dir / "Sample_Ref").exists())
+            self.assertTrue(saved_ref.is_file())
+
+            # 6. Deleting missing reference returns 404
+            miss_del = self.client.delete("/api/references/Sample_Ref", headers=headers)
+            self.assertEqual(miss_del.status_code, 404)
+
+    def test_references_rejects_duplicate_sha256_content(self):
+        from unittest.mock import MagicMock
+
+        frames_col = MagicMock()
+        frames_col.count_documents = AsyncMock(return_value=0)
+        videos_col = MagicMock()
+        videos_col.find_one = AsyncMock(return_value={"video_id": "Video_111"})
+        fake_db = {"frames": frames_col, "videos": videos_col}
+
+        with (
+            patch.object(config, "CLIPMATCH_API_KEY", "top-secret"),
+            patch.object(config, "DB_VIDEOS_DIR", self.db_dir),
+            patch.object(config, "QUERY_UPLOAD_DIR", self.upload_dir),
+            patch("routers.references.get_database", return_value=fake_db),
+            patch("routers.references._validate_video_file"),
+        ):
+            res = self.client.post(
+                "/api/references",
+                headers={"X-API-Key": "top-secret"},
+                files={"video": ("Video_114.mp4", b"identical-video-bytes", "video/mp4")},
+            )
+            self.assertEqual(res.status_code, 409)
+            self.assertIn("Video_111", res.json()["detail"])
+            self.assertEqual(list(self.upload_dir.glob("*")), [])
+            self.assertFalse((self.db_dir / "Video_114.mp4").exists())
+
+
+class IngestionSafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.videos_dir = self.root / "db_videos"
+        self.frames_dir = self.root / "processed_frames"
+        self.videos_dir.mkdir(parents=True, exist_ok=True)
+        self.frames_dir.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_compute_sha256_and_cleanup_processed_frames(self):
+        import hashlib
+        import ingest
+
+        sample = self.root / "sample.bin"
+        payload = b"abc" * 5000
+        sample.write_bytes(payload)
+        self.assertEqual(
+            ingest.compute_file_sha256(sample, chunk_size=64),
+            hashlib.sha256(payload).hexdigest(),
+        )
+
+        target = self.frames_dir / "Video_01" / "1fps"
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "frame_00000000.png").write_bytes(b"png")
+        ingest.cleanup_processed_frames("Video_01", processed_frames_dir=self.frames_dir)
+        self.assertFalse((self.frames_dir / "Video_01").exists())
+
+    def test_ingest_skips_duplicate_sha256_and_cleans_stale_pngs_on_force(self):
+        from unittest.mock import MagicMock
+        import ingest
+
+        (self.videos_dir / "Video_111.mp4").write_bytes(b"duplicate-content")
+        (self.videos_dir / "Video_114.mp4").write_bytes(b"duplicate-content")
+        stale_dir = self.frames_dir / "Video_111" / "1fps"
+        stale_dir.mkdir(parents=True, exist_ok=True)
+        stale_png = stale_dir / "stale.png"
+        stale_png.write_bytes(b"old")
+
+        frames_col = MagicMock()
+        frames_col.delete_many.return_value = MagicMock(deleted_count=3)
+        stored_videos = {}
+
+        class FakeVideosCol:
+            def create_index(self, *args, **kwargs):
+                return None
+
+            def delete_many(self, query):
+                stored_videos.pop(query.get("video_id"), None)
+                return MagicMock(deleted_count=1)
+
+            def find_one(self, query):
+                sha = query.get("sha256")
+                excluded = (query.get("video_id") or {}).get("$ne")
+                for vid, doc in stored_videos.items():
+                    if doc["sha256"] == sha and vid != excluded:
+                        return doc
+                return None
+
+            def update_one(self, filt, update, upsert=False):
+                stored_videos[filt["video_id"]] = update["$set"]
+
+        fake_db = {"frames": frames_col, "videos": FakeVideosCol()}
+        fake_client = MagicMock()
+        fake_client.__getitem__.return_value = fake_db
+
+        with (
+            patch.object(config, "DB_VIDEOS_DIR", self.videos_dir),
+            patch.object(config, "PROCESSED_FRAMES_DIR", self.frames_dir),
+            patch.object(config, "QUERY_UPLOAD_DIR", self.root / "uploads"),
+            patch("ingest.pymongo.MongoClient", return_value=fake_client),
+            patch("ingest._ingest_video", return_value=5) as ingest_vid_mock,
+            patch(
+                "ingest.build_video_metadata",
+                side_effect=lambda p, vid, sha, cnt: {
+                    "video_id": vid,
+                    "sha256": sha,
+                    "filename": p.name,
+                    "frame_count": cnt,
+                },
+            ),
+        ):
+            ingest.ingest(self.videos_dir, force=True)
+
+        self.assertFalse(stale_png.exists())
+        ingest_vid_mock.assert_called_once()
+        self.assertEqual(list(stored_videos.keys()), ["Video_111"])
+        self.assertNotIn("video_bytes", stored_videos["Video_111"])
+
+    def test_ensure_ingestion_indexes_handles_legacy_index_conflict(self):
+        from unittest.mock import MagicMock
+        from pymongo.errors import OperationFailure
+        import ingest
+
+        frames_col = MagicMock()
+        frames_col.create_index.side_effect = [
+            "ok1",
+            "ok2",
+            OperationFailure("Index already exists with different options"),
+            "ok3",
+        ]
+        videos_col = MagicMock()
+        fake_db = {"frames": frames_col, "videos": videos_col}
+
+        ingest.ensure_ingestion_indexes(fake_db)
+        self.assertEqual(frames_col.create_index.call_count, 4)
+        self.assertEqual(videos_col.create_index.call_count, 2)
 
 
 if __name__ == "__main__":

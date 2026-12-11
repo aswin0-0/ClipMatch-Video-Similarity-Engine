@@ -24,7 +24,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -51,7 +51,7 @@ from services.frame_extractor import (
     load_frame_from_bytes,
     load_frame_from_disk,
 )
-from services.ncc import best_ncc_result, sliding_window_ncc, sliding_window_ncc_oriented
+from services.ncc import sliding_window_ncc_oriented
 
 logger = logging.getLogger(__name__)
 
@@ -222,21 +222,10 @@ def _coarse_search_live(
 
 # ── Pass 1 (legacy): Coarse search using pre-saved frames from disk ──────────
 
-def _coarse_search(
-    query_frames: list[np.ndarray],
-    db_docs: list[FrameDoc],
-) -> dict[str, list[tuple[float, float]]]:
-    """
-    Compare query frames against every DB document (pre-saved frames on disk).
-
-    This is the legacy approach used by the API endpoint. For the CLI,
-    use _coarse_search_live() instead for better performance.
-    """
-    from collections import defaultdict
-
-    by_video: dict[str, list[tuple[np.ndarray, float]]] = defaultdict(list)
-
-    for doc in db_docs:
+def _load_frames_from_docs(docs: list[FrameDoc]) -> list[tuple[np.ndarray, float]]:
+    """Decode and sort (frame, timestamp_sec) pairs from MongoDB frame docs."""
+    frames: list[tuple[np.ndarray, float]] = []
+    for doc in docs:
         try:
             if doc.get("frame_data"):
                 frame = load_frame_from_bytes(doc["frame_data"])
@@ -244,27 +233,57 @@ def _coarse_search(
                 frame = load_frame_from_disk(doc["frame_path"])
             else:
                 continue
-            by_video[doc["video_id"]].append((frame, float(doc["timestamp_sec"])))
+            frames.append((frame, float(doc["timestamp_sec"])))
         except (FileNotFoundError, IOError) as exc:
             logger.warning("Skipping frame for '%s': %s", doc.get("video_id"), exc)
 
-    for vid in by_video:
-        by_video[vid].sort(key=lambda x: x[1])
+    frames.sort(key=lambda x: x[1])
+    return frames
+
+
+def _score_coarse_video(
+    query_frames: list[np.ndarray],
+    db_frames: list[tuple[np.ndarray, float]],
+) -> list[tuple[float, float]]:
+    """Score one video's coarse frames and return windows above threshold."""
+    scored_oriented = sliding_window_ncc_oriented(
+        query_frames,
+        db_frames,
+        step=1,
+        mirror_matching=ENABLE_MIRROR_MATCHING,
+        enable_patch_early_rejection=ENABLE_PATCH_EARLY_REJECTION,
+        patch_grid_size=PATCH_GRID_SIZE,
+        patch_score_threshold=PATCH_SCORE_THRESHOLD,
+        patch_min_pass_ratio=PATCH_MIN_PASS_RATIO,
+    )
+    return [
+        (score, ts)
+        for score, ts, _ in scored_oriented
+        if score >= NCC_COARSE_THRESHOLD
+    ]
+
+
+def _coarse_search(
+    query_frames: list[np.ndarray],
+    db_docs: list[FrameDoc],
+) -> dict[str, list[tuple[float, float]]]:
+    """
+    Compare query frames against pre-loaded DB frame documents.
+
+    Kept for callers/tests that pass an in-memory list of frame docs.
+    """
+    from collections import defaultdict
+
+    by_video_docs: dict[str, list[FrameDoc]] = defaultdict(list)
+    for doc in db_docs:
+        vid = doc.get("video_id")
+        if vid:
+            by_video_docs[vid].append(doc)
 
     candidates: dict[str, list[tuple[float, float]]] = {}
-
-    for video_id, db_frames in by_video.items():
-        scored = sliding_window_ncc(
-            query_frames,
-            db_frames,
-            step=1,
-            enable_patch_early_rejection=ENABLE_PATCH_EARLY_REJECTION,
-            patch_grid_size=PATCH_GRID_SIZE,
-            patch_score_threshold=PATCH_SCORE_THRESHOLD,
-            patch_min_pass_ratio=PATCH_MIN_PASS_RATIO,
-        )
-        above_threshold = [(s, t) for s, t in scored if s >= NCC_COARSE_THRESHOLD]
-
+    for video_id, docs in by_video_docs.items():
+        db_frames = _load_frames_from_docs(docs)
+        above_threshold = _score_coarse_video(query_frames, db_frames)
         if above_threshold:
             candidates[video_id] = above_threshold
 
@@ -383,6 +402,86 @@ def _fine_search(
     return overall_best
 
 
+# ── Shared candidate fine-search helper ───────────────────────────────────────
+
+def _resolve_query_duration_sec(
+    query_clip_path: str | Path,
+    query_frames_coarse: list[tuple[np.ndarray, float]],
+    coarse_fps: int,
+) -> float:
+    """Return query duration from metadata, falling back to coarse frame span."""
+    try:
+        duration = get_video_duration_sec(query_clip_path)
+        if duration > 0:
+            return duration
+    except IOError:
+        pass
+    return query_frames_coarse[-1][1] - query_frames_coarse[0][1] + 1 / coarse_fps
+
+
+def _evaluate_fine_candidates(
+    query_clip_path: str | Path,
+    candidates: dict[str, list[tuple[float, float]]],
+    db_video_paths: dict[str, str | Path],
+    query_duration_sec: float,
+    method: str = "standard",
+    coarse_scores: dict | None = None,
+) -> MatchResult:
+    """Rank coarse candidates by peak score and run Pass 2 fine search."""
+    query_frames_fine = extract_frames_at_fps(query_clip_path, FINE_FPS)
+    ranked_candidates = sorted(
+        candidates.items(),
+        key=lambda item: max(score for score, _ in item[1]),
+        reverse=True,
+    )
+
+    overall_best: tuple[float, float, str, Path, str] | None = None
+    for video_id, candidate_windows in ranked_candidates:
+        video_path = db_video_paths.get(video_id)
+        if not video_path:
+            logger.warning("No video file path registered for video_id='%s'", video_id)
+            continue
+
+        logger.info("Starting fine search for candidate '%s' at %d FPS...", video_id, FINE_FPS)
+        fine_result = _fine_search(
+            query_clip_path,
+            video_path,
+            candidate_windows,
+            query_duration_sec,
+            method=method,
+            query_frames_fine=query_frames_fine,
+            mirror_matching=ENABLE_MIRROR_MATCHING,
+            enable_patch_early_rejection=False,
+        )
+        if fine_result:
+            score, ts, orientation = fine_result
+            if overall_best is None or score > overall_best[0]:
+                overall_best = (score, ts, video_id, Path(video_path), orientation)
+
+    if overall_best:
+        best_score, best_ts, best_vid, best_path, orientation = overall_best
+        logger.info(
+            "Match found: video='%s', timestamp=%.2fs, confidence=%.4f",
+            best_vid,
+            best_ts,
+            best_score,
+        )
+        return MatchResult(
+            matched=True,
+            video_id=best_vid,
+            video_filename=best_path.name,
+            timestamp_sec=best_ts,
+            start_timestamp_sec=best_ts,
+            end_timestamp_sec=best_ts + query_duration_sec,
+            confidence=round(best_score, 4),
+            match_orientation=orientation,
+            coarse_scores=coarse_scores or {},
+        )
+
+    logger.info("Fine search: no match above threshold.")
+    return MatchResult(matched=False, coarse_scores=coarse_scores or {})
+
+
 # ── Public API (live extraction — used by CLI) ────────────────────────────────
 
 def match_query_clip_live(
@@ -390,6 +489,7 @@ def match_query_clip_live(
     db_video_paths: dict[str, str | Path],
     coarse_fps: int = 1,
     method: str = "standard",
+    stop_on_first_hit: bool = False,
 ) -> MatchResult:
     """
     Run the two-pass NCC pipeline using live frame extraction.
@@ -399,10 +499,11 @@ def match_query_clip_live(
     more reliable than the pre-saved approach.
 
     Args:
-        query_clip_path: Path to the uploaded query clip file.
-        db_video_paths:  Mapping of video_id → path to original DB video file.
-        coarse_fps:      FPS for coarse extraction (default: 1).
-        method:          'standard' or 'diagonal'.
+        query_clip_path:   Path to the uploaded query clip file.
+        db_video_paths:    Mapping of video_id → path to original DB video file.
+        coarse_fps:        FPS for coarse extraction (default: 1).
+        method:            'standard', 'diagonal', or 'alternate'.
+        stop_on_first_hit: If True, stop coarse scan after the first threshold hit.
 
     Returns:
         MatchResult with diagnostics.
@@ -415,67 +516,30 @@ def match_query_clip_live(
         return MatchResult(matched=False)
 
     logger.info("Query clip: %d frames at %d FPS", len(query_frames_coarse), coarse_fps)
-    try:
-        query_duration_sec = get_video_duration_sec(query_clip_path)
-    except IOError:
-        query_duration_sec = (
-            query_frames_coarse[-1][1] - query_frames_coarse[0][1] + 1 / coarse_fps
-        )
+    query_duration_sec = _resolve_query_duration_sec(
+        query_clip_path, query_frames_coarse, coarse_fps
+    )
     candidates, best_per_video = _coarse_search_live(
         query_frames_coarse,
         db_video_paths,
         coarse_fps=coarse_fps,
         method=method,
-        stop_on_first_hit=True,
+        stop_on_first_hit=stop_on_first_hit,
     )
 
     if not candidates:
         logger.info("Coarse search: no candidates found.")
         return MatchResult(matched=False, coarse_scores=best_per_video)
 
-    query_frames_fine = extract_frames_at_fps(query_clip_path, FINE_FPS)
     logger.info("Starting fine search over %d coarse candidate(s) at %d FPS.", len(candidates), FINE_FPS)
-
-    video_id, candidate_windows = next(iter(candidates.items()))
-    video_path = db_video_paths.get(video_id)
-    if not video_path:
-        logger.warning("No video file path registered for video_id='%s'", video_id)
-        return MatchResult(matched=False, coarse_scores=best_per_video)
-
-    logger.info("Starting fine search for the coarse-hit video '%s' at %d FPS...", video_id, FINE_FPS)
-    fine_result = _fine_search(
-        query_clip_path,
-        video_path,
-        candidate_windows,
-        query_duration_sec,
+    return _evaluate_fine_candidates(
+        query_clip_path=query_clip_path,
+        candidates=candidates,
+        db_video_paths=db_video_paths,
+        query_duration_sec=query_duration_sec,
         method=method,
-        query_frames_fine=query_frames_fine,
-        mirror_matching=ENABLE_MIRROR_MATCHING,
-        enable_patch_early_rejection=False,
+        coarse_scores=best_per_video,
     )
-
-    if fine_result:
-        fine_score, fine_ts, orientation = fine_result
-        logger.info(
-            "Fine match found: video='%s', timestamp=%.2fs, confidence=%.4f",
-            video_id,
-            fine_ts,
-            fine_score,
-        )
-        return MatchResult(
-            matched=True,
-            video_id=video_id,
-            video_filename=Path(video_path).name,
-            timestamp_sec=fine_ts,
-            start_timestamp_sec=fine_ts,
-            end_timestamp_sec=fine_ts + query_duration_sec,
-            confidence=round(fine_score, 4),
-            match_orientation=orientation,
-            coarse_scores=best_per_video,
-        )
-
-    logger.info("Fine search: no match above threshold for coarse-hit video '%s'.", video_id)
-    return MatchResult(matched=False, coarse_scores=best_per_video)
 
 
 # ── Public API (pre-saved frames — used by FastAPI endpoint) ──────────────────
@@ -486,7 +550,7 @@ def match_query_clip(
     db_video_paths: dict[str, str | Path],
 ) -> MatchResult:
     """
-    Run the two-pass NCC pipeline using pre-saved frames from disk.
+    Run the two-pass NCC pipeline using pre-saved frames from disk or MongoDB.
 
     This is the original approach used by the FastAPI route handler.
     For CLI usage, prefer ``match_query_clip_live()`` instead.
@@ -515,52 +579,67 @@ def match_query_clip(
         return MatchResult(matched=False)
 
     logger.info("Starting fine search over %d candidate video(s).", len(candidates))
+    query_duration_sec = _resolve_query_duration_sec(
+        query_clip_path, query_frames_with_ts, COARSE_FPS
+    )
+    return _evaluate_fine_candidates(
+        query_clip_path=query_clip_path,
+        candidates=candidates,
+        db_video_paths=db_video_paths,
+        query_duration_sec=query_duration_sec,
+        method="standard",
+    )
 
-    try:
-        query_duration_sec = get_video_duration_sec(query_clip_path)
-    except IOError:
-        query_duration_sec = (
-            query_frames_with_ts[-1][1] - query_frames_with_ts[0][1] + 1 / COARSE_FPS
-        )
-    query_frames_fine = extract_frames_at_fps(query_clip_path, FINE_FPS)
 
-    overall_best: tuple[float, float, str, str] | None = None
+def match_query_clip_per_video(
+    query_clip_path: str | Path,
+    video_ids: list[str],
+    fetch_video_docs: Callable[[str], list[FrameDoc]],
+    db_video_paths: dict[str, str | Path],
+) -> MatchResult:
+    """
+    Memory-bounded two-pass NCC pipeline for the FastAPI endpoint.
 
-    for video_id, candidate_windows in candidates.items():
-        video_path = db_video_paths.get(video_id)
-        if not video_path:
-            logger.warning("No video file path registered for video_id='%s'", video_id)
+    Fetches and decodes coarse frames one ``video_id`` at a time so the full
+    corpus is never held decoded in memory simultaneously.
+    """
+    logger.info(
+        "Starting per-video coarse search across %d video(s) for query: %s",
+        len(video_ids),
+        query_clip_path,
+    )
+
+    query_frames_with_ts = extract_frames_at_fps(query_clip_path, COARSE_FPS)
+    query_frames_coarse = [f for f, _ in query_frames_with_ts]
+
+    if not query_frames_coarse:
+        logger.error("No frames extracted from query clip '%s'", query_clip_path)
+        return MatchResult(matched=False)
+
+    candidates: dict[str, list[tuple[float, float]]] = {}
+    for video_id in sorted(video_ids, key=video_sort_key):
+        docs = fetch_video_docs(video_id)
+        if not docs:
             continue
+        db_frames = _load_frames_from_docs(docs)
+        if len(db_frames) < len(query_frames_coarse):
+            continue
+        above_threshold = _score_coarse_video(query_frames_coarse, db_frames)
+        if above_threshold:
+            candidates[video_id] = above_threshold
 
-        fine_result = _fine_search(
-            query_clip_path,
-            video_path,
-            candidate_windows,
-            query_duration_sec,
-            query_frames_fine=query_frames_fine,
-            mirror_matching=ENABLE_MIRROR_MATCHING,
-        )
+    if not candidates:
+        logger.info("Coarse search: no candidates found.")
+        return MatchResult(matched=False)
 
-        if fine_result:
-            score, ts, orientation = fine_result
-            if overall_best is None or score > overall_best[0]:
-                overall_best = (score, ts, video_id, orientation)
-
-    if overall_best:
-        best_score, best_ts, best_vid, orientation = overall_best
-        logger.info(
-            "Match found: video='%s', timestamp=%.2fs, confidence=%.4f",
-            best_vid, best_ts, best_score,
-        )
-        return MatchResult(
-            matched=True,
-            video_id=best_vid,
-            timestamp_sec=best_ts,
-            start_timestamp_sec=best_ts,
-            end_timestamp_sec=best_ts + query_duration_sec,
-            confidence=round(best_score, 4),
-            match_orientation=orientation,
-        )
-
-    logger.info("Fine search: no match above threshold.")
-    return MatchResult(matched=False)
+    logger.info("Starting fine search over %d candidate video(s).", len(candidates))
+    query_duration_sec = _resolve_query_duration_sec(
+        query_clip_path, query_frames_with_ts, COARSE_FPS
+    )
+    return _evaluate_fine_candidates(
+        query_clip_path=query_clip_path,
+        candidates=candidates,
+        db_video_paths=db_video_paths,
+        query_duration_sec=query_duration_sec,
+        method="standard",
+    )

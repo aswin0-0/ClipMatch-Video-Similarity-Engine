@@ -15,17 +15,21 @@ Responsibilities:
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
+import time
 import uuid
 from functools import partial
 from pathlib import Path
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+import cv2
+import pymongo
+from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 
-from config import COARSE_FPS, DB_VIDEOS_DIR, QUERY_UPLOAD_DIR
-from database import get_database
-from services.matcher import MatchResult, match_query_clip
+import config
+from database import get_database, get_sync_database
+from services.matcher import MatchResult, match_query_clip_per_video
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -33,32 +37,161 @@ router = APIRouter()
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
-async def _save_upload(upload: UploadFile) -> Path:
+_UPLOAD_CHUNK_BYTES = 1024 * 1024
+
+
+def verify_api_key(
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
+) -> None:
+    """Enforce server-side API key authorization unless explicitly disabled."""
+    expected = config.CLIPMATCH_API_KEY
+    if not expected:
+        if config.ALLOW_UNAUTHENTICATED:
+            return
+        raise HTTPException(
+            status_code=503,
+            detail="Server authentication is not configured.",
+        )
+
+    provided = (x_api_key or "").strip()
+    if not provided and authorization:
+        scheme, _, token = authorization.partition(" ")
+        if scheme.lower() == "bearer":
+            provided = token.strip()
+
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing API key.",
+        )
+
+
+def _validate_upload_metadata(upload: UploadFile) -> str:
+    """Validate uploaded filename extension and MIME content-type."""
+    suffix = Path(upload.filename or "").suffix.lower()
+    if suffix not in config.ALLOWED_VIDEO_EXTENSIONS:
+        logger.warning("Rejected upload with extension='%s'", suffix or "<none>")
+        raise HTTPException(
+            status_code=415,
+            detail="Unsupported media type. Please upload a valid video file.",
+        )
+
+    content_type = (upload.content_type or "").lower()
+    if not (
+        content_type.startswith("video/")
+        or content_type == "application/octet-stream"
+    ):
+        logger.warning("Rejected upload with content_type='%s'", content_type)
+        raise HTTPException(
+            status_code=415,
+            detail="Unsupported media type. Please upload a video file.",
+        )
+    return suffix
+
+
+async def _save_upload(
+    upload: UploadFile,
+    suffix: str,
+    dest_dir: Path | None = None,
+    max_bytes: int | None = None,
+) -> Path:
     """
-    Persist an uploaded file to QUERY_UPLOAD_DIR with a unique filename.
+    Stream an uploaded file to *dest_dir* (default QUERY_UPLOAD_DIR) under *max_bytes*.
 
-    Returns the absolute path to the saved file.
+    Returns the path to the saved temporary file.
     """
-    QUERY_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    target_dir = dest_dir or config.QUERY_UPLOAD_DIR
+    limit_bytes = config.MAX_UPLOAD_BYTES if max_bytes is None else max_bytes
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dest = target_dir / f"{uuid.uuid4().hex}{suffix}"
 
-    suffix = Path(upload.filename or "query.mp4").suffix or ".mp4"
-    filename = f"{uuid.uuid4().hex}{suffix}"
-    dest = QUERY_UPLOAD_DIR / filename
+    total_bytes = 0
+    try:
+        with dest.open("wb") as out:
+            while True:
+                chunk = await upload.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > limit_bytes:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            f"Uploaded file exceeds maximum allowed size of "
+                            f"{limit_bytes} bytes."
+                        ),
+                    )
+                out.write(chunk)
+    except Exception:
+        _cleanup(dest)
+        raise
 
-    content = await upload.read()
-    dest.write_bytes(content)
-    logger.info("Saved query clip to: %s (%d bytes)", dest, len(content))
+    if total_bytes == 0:
+        _cleanup(dest)
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    logger.info("Saved upload to: %s (%d bytes)", dest, total_bytes)
     return dest
 
 
-async def _fetch_coarse_docs() -> list[dict]:
-    """
-    Async: fetch all frame metadata documents ingested at COARSE_FPS from MongoDB.
-    Returns a list of plain dicts (serialization-safe).
-    """
+def _validate_video_file(
+    video_path: Path,
+    max_duration_sec: float | None = None,
+) -> dict[str, float]:
+    """Verify the uploaded file decodes as a real video within duration limits."""
+    duration_limit = (
+        config.MAX_QUERY_DURATION_SEC if max_duration_sec is None else max_duration_sec
+    )
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise HTTPException(status_code=400, detail="Invalid or unreadable video file.")
+
+    try:
+        width = float(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0.0)
+        height = float(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0.0)
+        source_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        frame_count = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+        ret, _ = cap.read()
+        if not ret or width <= 0 or height <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded file does not contain decodable video frames.",
+            )
+
+        duration_sec = (
+            frame_count / source_fps if source_fps > 0 and frame_count > 0 else 0.0
+        )
+        if duration_limit > 0 and duration_sec > duration_limit:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"Query clip exceeds maximum allowed duration of "
+                    f"{duration_limit:.0f}s."
+                ),
+            )
+        return {
+            "width": width,
+            "height": height,
+            "source_fps": source_fps,
+            "frame_count": frame_count,
+            "duration_sec": duration_sec,
+        }
+    finally:
+        cap.release()
+
+
+async def _fetch_coarse_video_ids() -> list[str]:
+    """Async: fetch distinct video_ids that have coarse frames ingested."""
     db = get_database()
+    return await db["frames"].distinct("video_id", {"fps": config.COARSE_FPS})
+
+
+def _fetch_video_coarse_docs_sync(video_id: str) -> list[dict]:
+    """Sync (executor thread): fetch coarse frame docs for one video_id."""
+    db = get_sync_database()
     cursor = db["frames"].find(
-        {"fps": COARSE_FPS},
+        {"video_id": video_id, "fps": config.COARSE_FPS},
         {
             "_id": 0,
             "video_id": 1,
@@ -67,33 +200,34 @@ async def _fetch_coarse_docs() -> list[dict]:
             "timestamp_sec": 1,
             "fps": 1,
         },
-    )
-    return await cursor.to_list(length=None)
+    ).sort("timestamp_sec", pymongo.ASCENDING)
+    return list(cursor)
 
 
-async def _fetch_db_video_paths() -> dict[str, Path]:
+async def _fetch_db_video_paths(
+    video_ids: list[str] | None = None,
+) -> dict[str, Path]:
     """
-    Async: fetch unique video_ids from MongoDB and map them to their
-    expected file paths under DB_VIDEOS_DIR.
+    Map ingested video_ids to their expected file paths under DB_VIDEOS_DIR.
 
     Convention: video files are stored as ``<DB_VIDEOS_DIR>/<video_id>.<ext>``.
-    We probe common video extensions to find the actual file.
+    We probe allowed video extensions to find the actual file.
     """
-    db = get_database()
-    video_ids: list[str] = await db["frames"].distinct("video_id")
+    if video_ids is None:
+        db = get_database()
+        video_ids = await db["frames"].distinct("video_id")
 
-    video_extensions = (".mp4", ".avi", ".mkv", ".mov", ".webm")
     mapping: dict[str, Path] = {}
 
     for vid in video_ids:
-        for ext in video_extensions:
-            candidate = DB_VIDEOS_DIR / f"{vid}{ext}"
+        for ext in config.ALLOWED_VIDEO_EXTENSIONS:
+            candidate = config.DB_VIDEOS_DIR / f"{vid}{ext}"
             if candidate.exists():
                 mapping[vid] = candidate
                 break
         else:
             logger.warning(
-                "No video file found for video_id='%s' in '%s'", vid, DB_VIDEOS_DIR
+                "No video file found for video_id='%s' in '%s'", vid, config.DB_VIDEOS_DIR
             )
 
     return mapping
@@ -108,7 +242,7 @@ def _cleanup(path: Path) -> None:
         logger.warning("Could not remove temp file '%s': %s", path, exc)
 
 
-def _format_response(result: MatchResult) -> JSONResponse:
+def _format_response(result: MatchResult, processing_time: float = 0.0) -> JSONResponse:
     """Serialize a MatchResult into the API response schema."""
     if result.matched:
         return JSONResponse(
@@ -123,6 +257,7 @@ def _format_response(result: MatchResult) -> JSONResponse:
                 "end_timestamp_sec": result.end_timestamp_sec,
                 "confidence": result.confidence,
                 "orientation": result.match_orientation,
+                "processing_time": round(processing_time, 2),
             },
         )
     return JSONResponse(
@@ -130,21 +265,28 @@ def _format_response(result: MatchResult) -> JSONResponse:
         content={
             "status": "no_match",
             "message": "Query clip not found in database.",
+            "processing_time": round(processing_time, 2),
         },
     )
 
 
 async def _run_matching(
     query_path: Path,
-    coarse_docs: list[dict],
+    video_ids: list[str],
     db_video_paths: dict[str, Path],
 ) -> MatchResult:
     """
-    Run the synchronous ``match_query_clip`` in the default thread-pool executor
+    Run the synchronous per-video matcher in the default thread-pool executor
     so it does not block the asyncio event loop.
     """
-    loop = asyncio.get_event_loop()
-    fn = partial(match_query_clip, query_path, coarse_docs, db_video_paths)
+    loop = asyncio.get_running_loop()
+    fn = partial(
+        match_query_clip_per_video,
+        query_path,
+        video_ids,
+        _fetch_video_coarse_docs_sync,
+        db_video_paths,
+    )
     return await loop.run_in_executor(None, fn)
 
 
@@ -155,6 +297,14 @@ async def _run_matching(
     summary="Match a query video clip against the database",
     response_description="Match result with video_id, timestamp, and confidence",
     tags=["Matching"],
+    dependencies=[Depends(verify_api_key)],
+)
+@router.post(
+    "/api/match",
+    summary="Match a query video clip against the database",
+    response_description="Match result with video_id, timestamp, and confidence",
+    tags=["Matching"],
+    dependencies=[Depends(verify_api_key)],
 )
 async def match_endpoint(
     file: UploadFile = File(..., description="Query video clip to match"),
@@ -163,41 +313,36 @@ async def match_endpoint(
     Upload a query video clip and find its best match in the database.
 
     - **Pass 1 (Coarse)**: 1-FPS NCC across all ingested DB frames.
-    - **Pass 2 (Fine)**: 24-FPS sliding-window NCC within the candidate window.
+    - **Pass 2 (Fine)**: 32-FPS sliding-window NCC within the candidate window.
 
     Returns JSON with `status`, `video_id`, `timestamp` (MM:SS), and `confidence`.
     """
-    # ── Validate content type ─────────────────────────────────────────────────
-    content_type = file.content_type or ""
-    if not (
-        content_type.startswith("video/")
-        or content_type == "application/octet-stream"
-    ):
-        logger.warning("Rejected upload with content_type='%s'", content_type)
-        raise HTTPException(
-            status_code=415,
-            detail="Unsupported media type. Please upload a video file.",
-        )
+    started = time.monotonic()
+    suffix = _validate_upload_metadata(file)
 
     query_path: Path | None = None
     try:
-        # ── 1. Save upload ────────────────────────────────────────────────────
-        query_path = await _save_upload(file)
+        # ── 1. Stream upload with size validation ─────────────────────────────
+        query_path = await _save_upload(file, suffix)
 
-        # ── 2. Fetch DB metadata (async, non-blocking) ────────────────────────
-        coarse_docs = await _fetch_coarse_docs()
-        if not coarse_docs:
+        # ── 2. Verify container decodes as a real video within duration limits ─
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, _validate_video_file, query_path)
+
+        # ── 3. Fetch ingested video IDs (async, non-blocking, lightweight) ────
+        video_ids = await _fetch_coarse_video_ids()
+        if not video_ids:
             raise HTTPException(
                 status_code=503,
                 detail="Database is empty. Please run ingest.py first.",
             )
 
-        db_video_paths = await _fetch_db_video_paths()
+        db_video_paths = await _fetch_db_video_paths(video_ids)
 
-        # ── 3. CPU-bound matching (offloaded to thread pool) ──────────────────
-        result: MatchResult = await _run_matching(query_path, coarse_docs, db_video_paths)
+        # ── 4. CPU-bound matching (per-video coarse streaming in thread pool) ─
+        result: MatchResult = await _run_matching(query_path, video_ids, db_video_paths)
 
-        return _format_response(result)
+        return _format_response(result, time.monotonic() - started)
 
     except HTTPException:
         raise
